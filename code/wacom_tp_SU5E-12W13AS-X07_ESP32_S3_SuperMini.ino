@@ -1,90 +1,91 @@
 // =============================================================================
-//  WACOM/ISDV4 → USB HID Digitizer для ESP32-S3 SuperMini
-//  Панель: WACOM DIGITIZER UNIT SU5E-12W13AS-X07 (ThinkPad X200/X201 Tablet)
+//  WACOM/ISDV4 → USB HID Digitizer for ESP32-S3 SuperMini
+//  Panel: WACOM DIGITIZER UNIT SU5E-12W13AS-X07 (ThinkPad X200/X201 Tablet)
 //
-//  ВАЖНО: это протокол ISDV4 (embedded Tablet PC digitizer).
-//  Пакет пера — 9 байт (byte7/8 — X/Y tilt, у этой
-//  панели наклон не поддерживается и всегда 0). Младшие биты X и Y хранятся не
-//  в byte2/byte4 целиком, а размазаны: byte2/byte4 дают только биты [6:2],
-//  а младшие 2 бита X и Y лежат в byte6 (см. parse_wacom4).
-//  Источник формата: https://github.com/linuxwacom/input-wacom/wiki/For-Developers:-ISDV4-Protocol
+//  IMPORTANT: This uses the ISDV4 protocol (embedded Tablet PC digitizer).
+//  The pen packet is 9 bytes long (bytes 7/8 contain X/Y tilt; this
+//  panel does not support tilt, so these values are always 0). The lower X and Y bits are not
+//  stored entirely in byte2/byte4: these bytes contain only bits [6:2],
+//  while the lower 2 bits of X and Y are stored in byte6 (see parse_wacom4).
+//  Protocol reference: https://github.com/linuxwacom/input-wacom/wiki/For-Developers:-ISDV4-Protocol
 //
-//  СОН/ПРОБУЖДЕНИЕ:
-//  - При USB suspend/disconnect: панели отправляется '0' и поднимается SLEEP,
-//    данные игнорируются, HID-отчёты не отправляются.
-//  - При resume/mount: снимается SLEEP, импульс RESET, панели отправляется '1',
-//    состояние пера сбрасывается.
-//  - После resume шина "передёргивается" (tud_disconnect/tud_connect), что
-//    заставляет хост заново энумерировать устройство (аналог usbreset).
+//  SLEEP / WAKE:
+//  - On USB suspend/disconnect: '0' is sent to the panel and SLEEP is asserted,
+//    incoming data is ignored, and no HID reports are sent.
+//  - On resume/mount: SLEEP is deasserted, RESET is pulsed, and '1' is sent to the panel;
+//    the pen state is reset.
+//  - After resume, the USB connection is toggled (tud_disconnect/tud_connect), which
+//    forces the host to enumerate the device again (similar to usbreset).
 // =============================================================================
 //
-//  ПОДКЛЮЧЕНИЕ:
-//  ┌─────────────────────┬────────────────────────────┐
-//  │  SU5E-12W13AS-X07   │ ESP32-S3 SuperMini         │
-//  ├─────────────────────┼────────────────────────────┤
-//  │ TX                  │ GPIO4  (RX1)               │
-//  │ RX                  │ GPIO5  (TX1)               │
-//  │ GND                 │ GND                        │
-//  │ VCC (3.3В)          │ 3V3                        │
-//  │ RESET               │ GPIO6 (в покое — на GND    │
-//  │                     │  через 4.7–10 кОм, если    │
-//  │                     │  GPIO6 не подключён)       │
-//  │ SLEEP               │ GPIO7                      │
-//  │ PROXIMITY           │ GPIO8 (необязательно)      │
-//  └─────────────────────┴────────────────────────────┘
+//  WIRING:
+//  ┌─────────────────────┬────────────────────────────────────────────────────────┐
+//  │  SU5E-12W13AS-X07   │ ESP32-S3 SuperMini                                     │
+//  ├─────────────────────┼────────────────────────────────────────────────────────┤
+//  │ TX                  │ GPIO4  (RX1)                                           │
+//  │ RX                  │ GPIO5  (TX1)                                           │
+//  │ GND                 │ GND                                                    │
+//  │ VCC (3.3V)          │ 3V3                                                    │
+//  │ RESET               │ GPIO6 (normally tied to GND).                          │
+//  │                     │ OR connect to GND through a 4.7–10 kΩ resistor if      │
+//  │                     │ GPIO6 is not connected                                 │
+//  │                     │                                                        │
+//  │ SLEEP               │ GPIO7                                                  │
+//  │ PROXIMITY           │ GPIO8 (optional)                                       │
+//  └─────────────────────┴────────────────────────────────────────────────────────┘
 //
-//  НАСТРОЙКА Arduino IDE:
+//  ARDUINO IDE SETTINGS:
 //  - USB Mode:         "USB-OTG (TinyUSB)"
 //  - USB CDC On Boot:  "Disabled"
 //  - CPU Frequency:    40 MHz
-//  - Плата:            "ESP32S3 Dev Module", в Board Manager "esp32" by Espressif Systems, v3.3.12
-//  - Adafruit TinyUSB Library НЕ нужна
+//  - Board:            "ESP32S3 Dev Module"; install "esp32" by Espressif Systems v3.3.12 via Boards Manager
+//  - The Adafruit TinyUSB Library is NOT required
 // =============================================================================
 
 #include "USB.h"
 #include "USBHID.h"
-#include "WiFi.h"   // только чтобы явно выключить радио, WiFi тут не используется
+#include "WiFi.h"   // included only to explicitly disable the radio; WiFi is not used
 #include "tusb.h"   // tud_hid_n_ready / tud_hid_n_report / tud_mounted / tud_suspended / tud_connect
 
-// --- Пины UART ---
+// --- UART pins ---
 #define UART_RX_PIN     4
 #define UART_TX_PIN     5
 
-// --- Управляющие линии панели ---
+// --- Panel control lines ---
 #define PANEL_RES_PIN         6      // RESET
 #define PANEL_SLP_PIN         7      // SLEEP
 #define PANEL_PDCT_PIN        8      // PROXIMITY (выход панели), -1 = не использовать
 
-// Полярности — по аналогии с SU-040-X01, ПРОВЕРИТЬ на железе
-#define PANEL_SLP_SLEEP_LVL   HIGH   // уровень на SLEEP, при котором панель спит
-#define PANEL_RES_ACTIVE_LVL  LOW    // уровень на RESET, при котором панель в сбросе
-#define PANEL_WAKE_MS         100    // пауза после выхода из сна/сброса
+// Signal polarities are based on the SU-040-X01; VERIFY on hardware
+#define PANEL_SLP_SLEEP_LVL   HIGH   // SLEEP level that puts the panel to sleep
+#define PANEL_RES_ACTIVE_LVL  LOW    // RESET level that holds the panel in reset
+#define PANEL_WAKE_MS         100    // delay after waking/reset
 
-// --- Энергосбережение ESP32 во сне ---
-#define WORK_CPU_MHZ    40   // рабочая частота (как в настройках IDE)
-#define SLEEP_CPU_MHZ   0    // частота во сне; 0 = не менять
-#define SLEEP_LOOP_MS   50   // период опроса флага во сне
+// --- ESP32 power saving while asleep ---
+#define WORK_CPU_MHZ    40   // operating frequency (same as in IDE settings)
+#define SLEEP_CPU_MHZ   0    // frequency while asleep; 0 = do not change
+#define SLEEP_LOOP_MS   50   // sleep-state polling interval
 
-// --- Протокол ISDV4 ---
+// --- ISDV4 protocol ---
 #define WACOM4_BAUD       19200
-#define WACOM4_PACKET_LEN 9   // 9 байт (byte7/8 — X/Y tilt, не используются)
+#define WACOM4_PACKET_LEN 9   // 9 bytes (bytes 7/8 contain unused X/Y tilt values)
 #define WACOM4_CMD_START  '1'
 #define WACOM4_CMD_STOP   '0'
-#define PANEL_STOP_MS     50     // пауза между '0' и SLEEP
+#define PANEL_STOP_MS     50     // delay between sending '0' and asserting SLEEP
 
-// --- Если отчёт не уходит дольше этого времени при живом USB — перезагрузка ---
+// --- Restart if a report cannot be sent for this long while USB is active ---
 #define STUCK_TIMEOUT_MS  5000
 
-// --- Передёргивание шины после сна ---
-#define RESUME_SETTLE_MS  500   // ждём, пока хост проснётся
-#define RECONNECT_MS      300   // длительность "отключения" шины
+// --- Toggle USB connection after wake-up ---
+#define RESUME_SETTLE_MS  500   // wait for the host to wake up
+#define RECONNECT_MS      300   // USB disconnect duration
 
-// --- Лимиты координат (единственный источник правды: дескриптор берёт их отсюда) ---
+// --- Coordinate limits (single source of truth; the descriptor uses these values) ---
 #define MAX_X        6576
 #define MAX_Y        4128
 #define MAX_PRESSURE 255
 
-// Разбиение числа на байты для HID-дескриптора (little-endian)
+// Split a value into bytes for the HID descriptor (little-endian)
 #define LO8(v) ((v) & 0xFF)
 #define HI8(v) (((v) >> 8) & 0xFF)
 
@@ -95,9 +96,9 @@
 //    bit0 = Tip
 //    bit1 = Side Button 1
 //    bit2 = Side Button 2 / Eraser
-//    bit3 = Invert           (перо перевёрнуто — ластик в зоне)
+//    bit3 = Invert           (pen is flipped; eraser is in range)
 //    bit4 = In Range         (proximity)
-//    bit5 = Tablet Pick (резерв)
+//    bit5 = Tablet Pick (reserved)
 //    bit6-7 = padding
 //  Byte 1-2: X (uint16 LE)
 //  Byte 3-4: Y (uint16 LE)
@@ -109,21 +110,20 @@ static const uint8_t hid_descriptor[] = {
     0xA1, 0x01,
     0x09, 0x20,
     0xA1, 0x00,
-    // Кнопки: 6 бит + 2 padding
+    // Buttons: 6 bits + 2 padding bits
     0x09, 0x42,  // Tip Switch
     0x09, 0x44,  // Barrel Switch
     0x09, 0x45,  // Eraser
     0x09, 0x3C,  // Invert
     0x09, 0x32,  // In Range
-    0x09, 0x46,  // Tablet Pick (Barrel Switch 2, резерв)
+    0x09, 0x46,  // Tablet Pick (Barrel Switch 2, reserved)
     0x15, 0x00,
     0x25, 0x01,
     0x75, 0x01,
     0x95, 0x06,
     0x81, 0x02,
-    0x95, 0x02,  // padding до байта
+    0x95, 0x02,  // padding to complete the byte
     0x81, 0x03,
-    // X
     0x05, 0x01,
     0x09, 0x30,
     0x15, 0x00,
@@ -134,7 +134,6 @@ static const uint8_t hid_descriptor[] = {
     0x75, 0x10,
     0x95, 0x01,
     0x81, 0x02,
-    // Y
     0x09, 0x31,
     0x15, 0x00,
     0x26, LO8(MAX_Y), HI8(MAX_Y),   // Logical Max
@@ -142,7 +141,7 @@ static const uint8_t hid_descriptor[] = {
     0x75, 0x10,
     0x95, 0x01,
     0x81, 0x02,
-    // Pressure (0–255, 8 бит)
+    // Pressure (0–255, 8 bits)
     0x05, 0x0D,
     0x09, 0x30,
     0x15, 0x00,
@@ -155,7 +154,7 @@ static const uint8_t hid_descriptor[] = {
     0xC0
 };
 
-// Структура репорта — совпадает с дескриптором
+// Report structure — matches the HID descriptor
 struct __attribute__((packed)) PenReport {
     uint8_t  buttons;
     uint16_t x;
@@ -163,7 +162,7 @@ struct __attribute__((packed)) PenReport {
     uint8_t  pressure;
 };
 
-// Результат парсинга пакета ISDV4
+// Parsed ISDV4 packet data
 struct PenState {
     bool     proximity;
     bool     is_eraser;
@@ -175,9 +174,9 @@ struct PenState {
 
 // =============================================================================
 //  HID устройство
-//  Отправка идёт напрямую через TinyUSB (tud_hid_n_report), а не через
-//  USBHID::SendReport(): тот берёт внутренний семафор, который навсегда
-//  остаётся занятым, если USB уснул во время передачи.
+//  Reports are sent directly through TinyUSB (tud_hid_n_report), not through
+//  USBHID::SendReport(), which uses an internal semaphore that can remain
+//  locked forever if USB goes to sleep during transmission.
 // =============================================================================
 class WacomHID : public USBHIDDevice {
 public:
@@ -192,9 +191,9 @@ public:
         return sizeof(hid_descriptor);
     }
 
-    // true — отчёт принят стеком USB
+    // true — the report was accepted by the USB stack
     bool sendReport(const PenReport* report) {
-        if (!tud_hid_n_ready(0)) return false;   // не подключён / suspend / эндпоинт занят
+        if (!tud_hid_n_ready(0)) return false;   // not connected / suspended / endpoint busy
         return tud_hid_n_report(0, 0, report, sizeof(PenReport));
     }
 
@@ -203,10 +202,10 @@ public:
 
 WacomHID wacom;
 PenReport pen_report = {};
-bool     report_pending   = false;   // есть неотправленное состояние
+bool     report_pending   = false;   // an unsent state is pending
 uint32_t pending_since_ms = 0;
 
-// active_tool: фиксируется при входе в proximity
+// active_tool: set when the pen first enters proximity
 #define TOOL_NONE   0
 #define TOOL_PEN    1
 #define TOOL_ERASER 2
@@ -216,24 +215,24 @@ uint8_t buf[WACOM4_PACKET_LEN * 2];
 uint8_t buf_len = 0;
 
 // =============================================================================
-//  Сон / пробуждение
+//  Sleep / wake-up
 // =============================================================================
-volatile bool usb_want_awake = true;    // выставляется из USB-событий
-volatile bool usb_resumed    = false;   // только по RESUME, не по STARTED
-bool panel_awake = false;               // фактическое состояние панели
+volatile bool usb_want_awake = true;    // set by USB events
+volatile bool usb_resumed    = false;   // set only on RESUME, not STARTED
+bool panel_awake = false;               // actual panel state
 
 static void usbEventCallback(void* arg, esp_event_base_t base, int32_t id, void* data) {
     if (base != ARDUINO_USB_EVENTS) return;
     switch (id) {
         case ARDUINO_USB_SUSPEND_EVENT:
-        case ARDUINO_USB_STOPPED_EVENT:    // шина сброшена / кабель отключён
+        case ARDUINO_USB_STOPPED_EVENT:    // bus reset / cable disconnected
             usb_want_awake = false;
             break;
         case ARDUINO_USB_RESUME_EVENT:
             usb_want_awake = true;
-            usb_resumed    = true;         // запросить переэнумерацию
+            usb_resumed    = true;         // request re-enumeration
             break;
-        case ARDUINO_USB_STARTED_EVENT:    // (пере)энумерация
+        case ARDUINO_USB_STARTED_EVENT:    // (re-)enumeration
             usb_want_awake = true;
             break;
         default:
@@ -253,26 +252,26 @@ static void drain_uart() {
 
 static void panel_sleep() {
     Serial1.write(WACOM4_CMD_STOP);
-    Serial1.flush();                 // ждём, пока байт реально уйдёт в UART
-    delay(PANEL_STOP_MS);            // даём панели обработать команду
+    Serial1.flush();                 // wait until the byte has actually been sent over UART
+    delay(PANEL_STOP_MS);            // give the panel time to process the command
     digitalWrite(PANEL_SLP_PIN, PANEL_SLP_SLEEP_LVL);
     drain_uart();
     buf_len = 0;
     reset_pen_state();
-    report_pending = false;          // хост спит — отправлять некому
+    report_pending = false;          // host is asleep; there is nowhere to send reports
     panel_awake = false;
 #if SLEEP_CPU_MHZ > 0
-    setCpuFrequencyMhz(SLEEP_CPU_MHZ);   // снижаем в самом конце
+    setCpuFrequencyMhz(SLEEP_CPU_MHZ);   // lower the frequency as the final step
 #endif
 }
 
 static void panel_wake() {
 #if SLEEP_CPU_MHZ > 0
-    setCpuFrequencyMhz(WORK_CPU_MHZ);    // возвращаем частоту до всего остального
+    setCpuFrequencyMhz(WORK_CPU_MHZ);    // restore the frequency before doing anything else
 #endif
     digitalWrite(PANEL_SLP_PIN, !PANEL_SLP_SLEEP_LVL);
 
-    // короткий аппаратный сброс
+    // brief hardware reset
     digitalWrite(PANEL_RES_PIN, PANEL_RES_ACTIVE_LVL);
     delay(5);
     digitalWrite(PANEL_RES_PIN, !PANEL_RES_ACTIVE_LVL);
@@ -285,12 +284,12 @@ static void panel_wake() {
     Serial1.flush();
     panel_awake = true;
 
-    // сообщаем хосту актуальное состояние (перо вне зоны, кнопки отпущены)
+    // report the current state to the host (pen out of range, buttons released)
     report_pending = true;
     pending_since_ms = millis();
 }
 
-// Отправить последнее состояние, если USB готов
+// Send the latest state if USB is ready
 static void try_send() {
     if (!report_pending) return;
     if (wacom.sendReport(&pen_report)) {
@@ -299,18 +298,18 @@ static void try_send() {
 }
 
 // =============================================================================
-//  Разбор пакета пера протокола ISDV4 (9 байт, без наклона):
+//  Parse a 9-byte ISDV4 pen packet (no tilt support):
 //
 //  byte0: bit7=1(sync) bit6=0(event) bit5=proximity bit2=eraser/side2
 //         bit1=side1 bit0=tip
 //  byte1: X[13:7]                      (все 7 бит)
-//  byte2: биты 2-6 = X[6:2]
+//  byte2: bits 2-6 = X[6:2]
 //  byte3: Y[13:7]
-//  byte4: биты 2-6 = Y[6:2]
+//  byte4: bits 2-6 = Y[6:2]
 //  byte5: Pressure[6:0]
-//  byte6: биты 5-6 = X[1:0], биты 3-4 = Y[1:0], биты 0-2 = Pressure[9:7]
-//  byte7: Y tilt (не используется, всегда 0)
-//  byte8: X tilt (не используется, всегда 0)
+//  byte6: bits 5-6 = X[1:0], bits 3-4 = Y[1:0], bits 0-2 = Pressure[9:7]
+//  byte7: Y tilt (unused, always 0)
+//  byte8: X tilt (unused, always 0)
 // =============================================================================
 PenState parse_wacom4(uint8_t* pkt) {
     PenState s;
@@ -331,7 +330,7 @@ PenState parse_wacom4(uint8_t* pkt) {
 
     uint16_t p_lo = pkt[5] & 0x7F;            // Pressure[6:0]
     uint16_t p_hi = pkt[6] & 0x07;            // Pressure[9:7]
-    s.pressure = (p_hi << 7) | p_lo;          // у этой панели факт. максимум 255
+    s.pressure = (p_hi << 7) | p_lo;          // actual maximum for this panel is 255
 
     return s;
 }
@@ -340,12 +339,12 @@ PenState parse_wacom4(uint8_t* pkt) {
 //  SETUP
 // =============================================================================
 void setup() {
-    // Радио (WiFi/BT) в этом проекте не используется вообще — на всякий случай
-    // выключаем явно, чтобы точно не жгло лишний ток в простое.
+    // WiFi and Bluetooth are not used in this project; disable them explicitly
+    // to avoid unnecessary power consumption while idle.
     WiFi.mode(WIFI_OFF);
     btStop();
 
-    // Управляющие линии панели — сразу в безопасное (рабочее) состояние
+    // Set the panel control lines to their safe (operational) state
     pinMode(PANEL_RES_PIN, OUTPUT);
     digitalWrite(PANEL_RES_PIN, !PANEL_RES_ACTIVE_LVL);
     pinMode(PANEL_SLP_PIN, OUTPUT);
@@ -368,19 +367,19 @@ void setup() {
     Serial1.begin(WACOM4_BAUD, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
     delay(100);
 
-    panel_wake();   // сброс + явный старт потока координат
+    panel_wake();   // reset + explicitly start the coordinate stream
 }
 
 // =============================================================================
 //  LOOP
 // =============================================================================
 void loop() {
-    // --- Переходы сон/пробуждение ---
+    // --- Sleep / wake-up transitions ---
     bool want = usb_want_awake;
     if (want && !panel_awake)      panel_wake();
     else if (!want && panel_awake) panel_sleep();
 
-    // --- После resume: принудительная переэнумерация, как usbreset ---
+    // --- After resume: force re-enumeration, similar to usbreset ---
     if (usb_resumed) {
         usb_resumed = false;
         delay(RESUME_SETTLE_MS);
@@ -389,18 +388,18 @@ void loop() {
         tud_connect();
     }
 
-    // --- Во сне всё игнорируем ---
+    // --- Ignore everything while asleep ---
     if (!panel_awake) {
         drain_uart();
         delay(SLEEP_LOOP_MS);
         return;
     }
 
-    // --- Чтение UART ---
+    // --- Read UART ---
     while (Serial1.available()) {
         uint8_t b = Serial1.read();
 
-        // Синхронизация: первый байт пакета должен иметь бит 7 = 1
+        // Synchronization: the first packet byte must have bit 7 set to 1
         if (buf_len == 0 && !(b & 0x80)) continue;
 
         buf[buf_len++] = b;
@@ -410,17 +409,17 @@ void loop() {
             buf_len = 0;
 
             if (pen.proximity) {
-                // Фиксируем инструмент при первом появлении в зоне
+                // Set the tool type when it first enters proximity
                 if (active_tool == TOOL_NONE) {
                     active_tool = pen.is_eraser ? TOOL_ERASER : TOOL_PEN;
                 }
 
-                // Ограничиваем значения лимитами дескриптора
+                // Clamp values to the descriptor limits
                 pen_report.x        = pen.x > MAX_X ? MAX_X : pen.x;
                 pen_report.y        = pen.y > MAX_Y ? MAX_Y : pen.y;
                 pen_report.pressure = (uint8_t)(pen.pressure > MAX_PRESSURE ? MAX_PRESSURE : pen.pressure);
 
-                uint8_t btns = (1 << 4);  // In Range всегда при proximity
+                uint8_t btns = (1 << 4);  // In Range is always set while in proximity
 
                 if (active_tool == TOOL_ERASER) {
                     btns |= (1 << 3);  // Invert
@@ -429,13 +428,13 @@ void loop() {
                 } else {
                     if (pen.tip)         btns |= (1 << 0);  // Tip Switch
                     if (pen.side_button) btns |= (1 << 1);  // Barrel Switch
-                    // Barrel Switch 2 — резерв, пока не используется
+                    // Barrel Switch 2 is reserved and currently unused
                 }
 
                 pen_report.buttons = btns;
 
             } else {
-                // Перо вышло из зоны — сброс
+                // Pen has left proximity — reset state
                 active_tool         = TOOL_NONE;
                 pen_report.buttons  = 0;
                 pen_report.pressure = 0;
@@ -447,10 +446,10 @@ void loop() {
         }
     }
 
-    // --- Повторная попытка, если эндпоинт был занят ---
+    // --- Retry if the endpoint was busy ---
     try_send();
 
-    // --- Страховка: USB жив, но отчёты не уходят ---
+    // --- Failsafe: USB is active, but reports are not being sent ---
     if (report_pending && tud_mounted() && !tud_suspended() &&
         (millis() - pending_since_ms) > STUCK_TIMEOUT_MS) {
         ESP.restart();
