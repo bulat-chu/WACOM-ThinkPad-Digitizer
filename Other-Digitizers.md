@@ -9,7 +9,8 @@ Pinout is same with SU-1208E-01X
 
 Connect them like in this picture.
 
-<img width="540" src="https://github.com/user-attachments/assets/4790296f-bf63-4b7e-9bfe-6c75ee169d57" />
-</br>
+<img width="540" src="https://github.com/user-attachments/assets/3f74b964-487b-44b4-b754-bacaea4b5d9c" />
+
+
 
 Codes for ESP32-S3 Super Mini [are here](https://github.com/bulat-chu/WACOM-ThinkPad-Digitizer/tree/main/code)
