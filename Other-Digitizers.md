@@ -1,8 +1,9 @@
-# SU-040-X01 and SU5E-12W13AS-X07 WACOM Digitizer
+## SU-040-X01 and SU5E-12W13AS-X07 WACOM Digitizer
 
----
+Just simple instruction for connecting this digitizers to ESP32-S3 Super Mini
 
-Pinout is same with SU-1208E-01X
+
+Pinout are same with SU-1208E-01X
 
 ![](https://github.com/bulat-chu/WACOM-ThinkPad-Digitizer/blob/main/images/pinout.png)
 
@@ -13,4 +14,4 @@ Connect them like in this picture.
 
 
 
-Codes for ESP32-S3 Super Mini [are here](https://github.com/bulat-chu/WACOM-ThinkPad-Digitizer/tree/main/code)
+ESP32 project codes [are here](https://github.com/bulat-chu/WACOM-ThinkPad-Digitizer/tree/main/code)
