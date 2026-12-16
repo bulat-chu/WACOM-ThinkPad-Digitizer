@@ -1,4 +1,4 @@
-# WACOM-ThinkPad-X60T-Digitizer
+# WACOM-ThinkPad-Digitizer
 
 This project is an unofficial interoperability implementation for legacy ISDV4 or WacomIV -compatible EMR panels.
 Wacom is a trademark of Wacom Co., Ltd.
@@ -10,7 +10,7 @@ Pinout found here [WebArchive](https://archive.org/details/rf-module-manual-2090
 How to connect and how to run it using USB-UART converter or ESP32 here [SU-1208E-01X](https://github.com/bulat-chu/WACOM-ThinkPad-Digitizer/blob/main/SU-1208E-01X.md).
 
 ---
-No description but connections in the firmware file. Pinout all of these panels are same.
+Brief information on connecting these two digitizers is provided [here](https://github.com/bulat-chu/WACOM-ThinkPad-Digitizer/blob/main/Other-Digitizers.md).
 
 [SU-040-X01](https://github.com/bulat-chu/WACOM-ThinkPad-Digitizer/blob/main/code/wacom_tp_SU-040-X01_ESP32-S3-SuperMini.ino)
 
